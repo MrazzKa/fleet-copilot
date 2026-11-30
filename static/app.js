@@ -49,7 +49,12 @@ $("#play").onclick = () => post("/api/control", { action: "toggle" });
 $("#reset").onclick = () => { if (confirm("Reset the day?")) { lastExpId = 0; lastBusId = 0; post("/api/control", { action: "reset" }); } };
 $("#skip").onclick = () => S && post("/api/control", { action: "jump", value: S.now + 30 });
 $$("#speeds button").forEach((b) => b.onclick = () => post("/api/control", { action: "speed", value: +b.dataset.s }));
-$(".agowhead").onclick = () => $("#agow").classList.toggle("open");
+$(".agowhead").onclick = () => {  // satellite view: header only -> buttons -> full details -> header only
+  const b = $("#agow");
+  if (b.classList.contains("mini")) b.classList.remove("mini");
+  else if (VIEW === "sat" && b.classList.contains("open")) { b.classList.remove("open"); b.classList.add("mini"); }
+  else b.classList.toggle("open");
+};
 $("#theme").onclick = () => setTheme(document.body.classList.contains("night") ? "field" : "night");
 $$(".agowbtns [data-ag]").forEach((b) => b.onclick = () => post("/api/agow", { action: b.dataset.ag }).then((r) => { if (!r.ok) toast(r.msg, "err"); else toast("AgOpenWeb <- " + b.textContent.trim()); }));
 $("#tts").onclick = () => { ttsOn = !ttsOn; $("#tts").textContent = ttsOn ? "🔊" : "🔈"; };
@@ -67,7 +72,7 @@ $("#feedTools").onchange = () => S && renderFeed();
 function buildQuick(specs) {
   const q = $("#quick"); q.innerHTML = "";
   const add = (h) => q.insertAdjacentHTML("beforeend", h);
-  add(`<span class="lbl">Faults:</span>`);
+  add(`<span class="lbl">Simulate:</span>`);
   Object.keys(specs).forEach((t) => add(`<button data-ev='{"kind":"breakdown","tractor":"${t}"}' style="border-color:${trColor[t]};color:${trColor[t]}">💥 Break ${t}</button>`));
   if (!JUDGE) Object.keys(specs).forEach((t) => add(`<button data-ev='{"kind":"repair","tractor":"${t}"}' title="Repair ${t}">✚ Fix ${t}</button>`));
   add(`<button data-bridge="north_bridge">⛔ N bridge</button><button data-bridge="south_bridge">⛔ S bridge</button><button data-ev='{"kind":"wind","mph":14,"hours":2}'>💨 Gust</button><button id="rushBtn">⚡ Rush</button>`);
@@ -98,11 +103,12 @@ $("#cmd").onsubmit = async (e) => {
 };
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 if (SR) {
-  const rec = new SR(); rec.lang = localStorage.getItem("voiceLang") || "en-US"; rec.interimResults = true; let on = false;
-  rec.onresult = (e) => { const t = [...e.results].map((r) => r[0].transcript).join(""); $("#cmdtext").value = t; if (e.results[e.results.length - 1].isFinal) { rec.stop(); setTimeout(() => $("#cmd").requestSubmit(), 150); } };
+  const rec = new SR(); rec.lang = "en-US"; rec.interimResults = true; rec.continuous = false; let on = false, heard = false;
+  rec.onstart = () => { heard = false; toast("Listening... speak now", "info"); };
+  rec.onresult = (e) => { heard = true; const t = [...e.results].map((r) => r[0].transcript).join(""); $("#cmdtext").value = t; if (e.results[e.results.length - 1].isFinal) { rec.stop(); setTimeout(() => $("#cmd").requestSubmit(), 150); } };
+  rec.onerror = (e) => { const why = { "not-allowed": "microphone blocked: click the lock icon in the address bar and allow the microphone", "no-speech": "no speech heard, try again closer to the mic", "audio-capture": "no microphone found, check Windows sound settings", "network": "speech service needs internet" }[e.error] || e.error; toast("Voice: " + why, "err"); };
   rec.onend = () => { on = false; $("#mic").classList.remove("rec"); };
-  $("#mic").onclick = () => { if (on) { rec.stop(); return; } on = true; $("#mic").classList.add("rec"); rec.start(); };
-  $("#mic").oncontextmenu = (e) => { e.preventDefault(); rec.lang = rec.lang === "en-US" ? "ru-RU" : "en-US"; localStorage.setItem("voiceLang", rec.lang); toast("Voice: " + rec.lang); };
+  $("#mic").onclick = () => { if (on) { rec.stop(); return; } on = true; $("#mic").classList.add("rec"); try { rec.start(); } catch (err) { on = false; $("#mic").classList.remove("rec"); toast("Voice: " + err.message, "err"); } };
 } else { $("#mic").onclick = () => toast("Voice input needs Chrome (localhost or https)", "err"); }
 
 function showAnswer(q, text, whynot, job) {
@@ -152,6 +158,7 @@ function onState() {
   const busy = (S.agents || []).filter((a) => a.busy);
   $("#thinking").style.display = busy.length ? "block" : "none";
   if (busy.length) $("#thinking").textContent = `🧠 ${busy.map((a) => a.title).join(" & ")} deliberating with ${busy[0].engine}, tractors keep working on the safe ⚡ reflex plan`;
+  if (VIEW === "sat" && typeof renderSat === "function") renderSat();
   if (domTick % 2 === 0) { renderOrchMetrics(); if (!JUDGE) renderFeed(); }
   if (domTick++ % 3 === 0) { renderTractors(); renderResil(); if (!JUDGE) { renderJobs(); renderLog(); } }
 }
@@ -161,7 +168,7 @@ function renderScore() {
   const cell = (a, b, lowerBetter, suffix = "") => { const win = lowerBetter ? a < b : a > b, lose = lowerBetter ? a > b : a < b; return [`<div class="v ${win ? "win" : ""}">${a}${suffix}</div>`, `<div class="v ${lose ? "" : "lose"}">${b}${suffix}</div>`]; };
   const cols = [["On time", cell(c.on_time, f.on_time, false, `<small>/${c.jobs_total}</small>`)], ["High-prio", cell(c.high_on_time, f.high_on_time, false, `<small>/${c.high_total}</small>`)],
     ["Hectares", cell(Math.round(c.area_done), Math.round(f.area_done), false)], ["Travel", cell(c.travel_min, f.travel_min, true)], ["Idle+wait", cell(c.idle_min + c.wait_min, f.idle_min + f.wait_min, true)]];
-  $("#score").innerHTML = `<div class="scoreboard"><div></div>${cols.map((x) => `<div class="h">${x[0]}</div>`).join("")}<div class="who co">Agents</div>${cols.map((x) => x[1][0]).join("")}<div class="who fc">FCFS ghost</div>${cols.map((x) => x[1][1]).join("")}</div>`;
+  $("#score").innerHTML = `<div class="scoreboard"><div></div>${cols.map((x) => `<div class="h">${x[0]}</div>`).join("")}<div class="who co">Agents</div>${cols.map((x) => x[1][0]).join("")}<div class="who fc" title="Baseline: the same day and events, planned first-come, first-served">Baseline (FCFS)</div>${cols.map((x) => x[1][1]).join("")}</div>`;
 }
 
 function renderOrchMetrics() {
@@ -355,7 +362,7 @@ function drawNet(t) {
     ctx.textBaseline = "alphabetic";
     ctx.font = "700 10.5px Inter, sans-serif"; ctx.fillStyle = col;
     const llmOn = S && S.orch && !S.orch.llm.startsWith("none");
-    const label = n === "llm" ? (llmOn ? "☁ " + S.orch.llm.split(":").slice(1).join(":").slice(0, 20) : "☁ no LLM -> rules") : nd.t;
+    const label = n === "llm" ? (llmOn ? "☁ " + S.orch.llm.split(":").slice(1).join(":").slice(0, 20) : "☁ no LLM -> rules") : (n === "telemetry" && stats.telemetry ? stats.telemetry.title : nd.t);
     if (n === "llm") { ctx.fillText(label, p.x, p.y + 4); }
     else if (["monitor", "planner", "safety", "execution", "navigation", "telemetry"].includes(n) && !roomy) { ctx.textAlign = "left"; ctx.fillText(label, p.x + R + 5, p.y - 2); }
     else ctx.fillText(label, p.x, p.y + R + 12);
@@ -378,15 +385,19 @@ window.addEventListener("resize", resize);
 new ResizeObserver(resize).observe(map); new ResizeObserver(resize).observe(net); new ResizeObserver(resize).observe(gantt);
 
 // ------------------------------------------------------------------ main view: AgOpenWeb or farm map
-let VIEW = null, agowUrl = null;
+let VIEW = null, agowUrl = null, SCN = "demo", INFO = null;
 function setView(v) {
   VIEW = v;
   $$("#viewsw button").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
   $("#agowview").classList.toggle("hidden", v !== "agow");
-  map.classList.toggle("hidden", v === "agow");
+  map.classList.toggle("hidden", v !== "farm");
+  $("#sat").classList.toggle("hidden", v !== "sat");
   $("#farmlegend").style.display = v === "agow" ? "none" : "";
+  $("#showGhost").parentElement.style.display = v === "sat" ? "none" : "";
   if (v === "agow") loadAgowFrame();
-  try { localStorage.setItem("fleet.view", v); } catch (e) { /* ignore */ }
+  $("#agow").classList.toggle("mini", v === "sat"); if (v === "sat") $("#agow").classList.remove("open");
+  if (v === "sat") { initSat(); setTimeout(() => { if (SATV.map) { SATV.map.invalidateSize(); if (!SATV.fitted) satFit(); } }, 40); }
+  try { localStorage.setItem("fleet.view." + SCN, v); } catch (e) { /* ignore */ }
   setTimeout(resize, 30);
 }
 $$("#viewsw button").forEach((b) => b.onclick = () => setView(b.dataset.view));
@@ -402,8 +413,13 @@ fetch("/api/info").then((r) => r.json()).then((info) => {
   const local = ["localhost", "127.0.0.1"].includes(location.hostname);
   agowUrl = info.agopenweb_view ? info.agopenweb_view.replace("localhost", local ? "localhost" : location.hostname) : null;
   if (agowUrl) $("#agowopen").href = agowUrl;
-  let saved = null; try { saved = localStorage.getItem("fleet.view"); } catch (e) { /* ignore */ }
-  setView(agowUrl && local && !JUDGE ? (saved || "agow") : "farm");
+  INFO = info; SCN = info.scenario_id || "demo";
+  const sat = !!(info.geo && window.L);  // real-farm scenario and Leaflet loaded (needs internet)
+  if (sat) $("#viewsw [data-view=sat]").style.display = "";
+  let saved = null; try { saved = localStorage.getItem("fleet.view." + SCN); } catch (e) { /* ignore */ }
+  if ((saved === "sat" && !sat) || (saved === "agow" && !(agowUrl && local))) saved = null;
+  const whenReady = (fn) => (W ? fn() : setTimeout(() => whenReady(fn), 100));  // the satellite view needs the static world first
+  whenReady(() => setView(saved || (sat ? "sat" : agowUrl && local && !JUDGE ? "agow" : "farm")));
   if (!agowUrl) $("#viewsw [data-view=agow]").style.display = "none";
 }).catch(() => setView("farm"));
 
@@ -508,7 +524,7 @@ function drawTractor(ctx, tr, ghost, t) {
   if (Math.abs(tr.x - W.depot[0]) < 0.6 && Math.abs(tr.y - W.depot[1]) < 0.6) { cx += (idx - 1) * cs * 0.45; cy += (ghost ? 0.35 : -0.1) * cs; }
   const R = cs * (ghost ? 0.3 : 0.38), col = trColor[tr.id];
   if (ghost) { ctx.globalAlpha = 0.6; ctx.setLineDash([3, 3]); ctx.strokeStyle = tr.status === "broken" ? T.red : T.ghost; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
-    ctx.fillStyle = T.ghost; ctx.font = `700 ${Math.max(8, cs * 0.25)}px Inter, sans-serif`; ctx.textAlign = "center"; ctx.fillText(`${tr.id}·FCFS`, cx, cy + R + 10); ctx.globalAlpha = 1; return; }
+    ctx.fillStyle = T.ghost; ctx.font = `700 ${Math.max(8, cs * 0.25)}px Inter, sans-serif`; ctx.textAlign = "center"; ctx.fillText(`${tr.id}·baseline`, cx, cy + R + 10); ctx.globalAlpha = 1; return; }
   if (tr.status === "work") { ctx.strokeStyle = hexA(col, 0.45); ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy, R + 6 + 3 * Math.sin(t / 200), 0, Math.PI * 2); ctx.stroke(); }
   if (tr.status === "broken") for (let i = 0; i < 4; i++) { const ph = (t / 1400 + i / 4) % 1; ctx.fillStyle = `rgba(90,90,90,${0.35 * (1 - ph)})`; ctx.beginPath(); ctx.arc(cx + Math.sin(i * 2 + t / 500) * 4, cy - R - ph * cs * 0.9, 3 + ph * 7, 0, Math.PI * 2); ctx.fill(); }
   ctx.fillStyle = tr.status === "broken" ? T.red : col; ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
@@ -533,7 +549,7 @@ function drawGantt() {
   const jt = Object.fromEntries(S.jobs.map((j) => [j.id, j.type]));
   rows.forEach(({ tr, ghost }, i) => {
     const y = rowY(i), h = rh - 5;
-    ctx.fillStyle = ghost ? T.muted : trColor[tr.id]; ctx.font = `700 ${ghost ? 9.5 : 11}px Inter`; ctx.textAlign = "left"; ctx.fillText(ghost ? `${tr.id} FCFS` : `${tr.id} ${tr.name}`, 2, y + h - 2);
+    ctx.fillStyle = ghost ? T.muted : trColor[tr.id]; ctx.font = `700 ${ghost ? 9.5 : 11}px Inter`; ctx.textAlign = "left"; ctx.fillText(ghost ? `${tr.id} baseline` : `${tr.id} ${tr.name}`, 2, y + h - 2);
     for (const [s, e, kind, job] of tr.history || []) { let c = { travel: "#b9b29f", wait: "#e0b45a", refuel: "#9a9a9a", swap: "#8b74d6", broken: "#d36b5d" }[kind]; if (kind === "work") c = TYPE_COLOR[jt[job]] || T.green; if (!c) continue; ctx.fillStyle = ghost ? hexA(c, 0.45) : c; ctx.fillRect(X(s), y, Math.max(1, X(e) - X(s)), h); }
     if (!ghost) {
       for (const tk of [...(tr.cur ? [tr.cur] : []), ...(tr.queue || [])]) {
@@ -571,5 +587,5 @@ function renderAgow() {
   if (p) { c.fillStyle = a.gps_fault_active ? T.red : "#0f766e"; c.beginPath(); c.arc(X(p.e), Y(p.n), 5, 0, Math.PI * 2); c.fill(); }
   c.fillStyle = T.muted; c.font = "600 9px Inter"; c.fillText(`${Math.round(span)} m`, 6, r.height - 6);
 }
-function frame(t) { if (VIEW !== "agow") drawMap(t); if (BOTTOM === "gantt") drawGantt(); if (S) { drawNet(t); if (Math.floor(t / 250) !== frame.k) { frame.k = Math.floor(t / 250); renderAgow(); } } requestAnimationFrame(frame); }
+function frame(t) { if (VIEW === "farm") drawMap(t); if (BOTTOM === "gantt") drawGantt(); if (S) { drawNet(t); if (Math.floor(t / 250) !== frame.k) { frame.k = Math.floor(t / 250); renderAgow(); } } requestAnimationFrame(frame); }
 requestAnimationFrame(frame);
