@@ -3,7 +3,8 @@
   if (!localStorage.getItem("mc.themed")) { setTheme("night"); localStorage.setItem("mc.themed", "1"); }  // dark theme once; the theme button still switches
   const STATUS = { work: "Working", travel: "Traveling", wait: "Waiting", refuel: "Refueling", swap: "Swapping implement", broken: "Broken", idle: "Idle" };
   const STEP_COLOR = { gps: "#ef5a4a", broke: "#ef5a4a", detected: "#e3a33b", route: "#5aa2ff", planned: "#5aa2ff", verified: "#3fb68b", rejected: "#ef5a4a",
-    executed: "#3fb68b", second: "#a78bfa", learned: "#a78bfa", recovered: "#2dd4bf", normal: "#2dd4bf" };
+    executed: "#3fb68b", second: "#a78bfa", learned: "#a78bfa", recovered: "#2dd4bf", normal: "#2dd4bf", awaiting: "#e3a33b", decision: "#f5f5f5" };
+  const OBJ = { on_time: "on-time first", protect_high: "protect high-priority", min_disruption: "fewest changes", min_travel: "least travel" };
   const ICON = {
     alert: '<svg width="13" height="13" viewBox="0 0 14 14"><path d="M7 1.5l6 11H1z" fill="none" stroke="#ef5a4a" stroke-width="1.5" stroke-linejoin="round"/><path d="M7 6v3" stroke="#ef5a4a" stroke-width="1.5"/></svg>',
     road: '<svg width="13" height="13" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.5" fill="none" stroke="#e3a33b" stroke-width="1.5"/><path d="M4 7h6" stroke="#e3a33b" stroke-width="1.8"/></svg>',
@@ -57,7 +58,7 @@
   function renderFleet() {
     const html = S.tractors.map((tr) => {
       const col = trColor[tr.id] || "#0e7490", st = tr.status, cur = tr.cur, j = cur && cur.job_id ? jobOf(cur.job_id) : null;
-      const what = j ? `<b>${j.id}</b> ${j.type} <span class="m">· ${esc(fieldName(j.field))}</span>` : cur ? esc(cur.label) : st === "broken" ? "Out of service, jobs re-planned" : "No task";
+      const what = j ? `<b>${j.id}</b> ${j.type} <span class="m">· ${esc(fieldName(j.field))}</span>` : cur ? esc(cur.label) : st === "broken" ? ((S.approvals || []).some((p) => / BROKE DOWN/.test(p.text) && p.text.startsWith(tr.id + " ")) ? "Out of service, new plan waits for approval" : "Out of service, jobs re-planned") : "No task";
       const pct = j ? (cur.pct ?? j.pct ?? 0) : 0;
       const nxt = (tr.queue || []).find((t) => t.kind === "job");
       const nj = nxt && jobOf(nxt.job_id);
@@ -90,18 +91,43 @@
   // ---------------------------------------------------------------- Alerts
   const open = new Set();
   const durTxt = (ms) => fmtDur(ms).replace("+", "");
+  // supervisor approval: plans that passed Safety and wait for a person (FLEET_APPROVAL=1 or the toggle in the Alerts header)
+  function approvalCards() {
+    return (S.approvals || []).map((p) => {
+      const obj = OBJ[(p.strategy || {}).objective] || (p.strategy || {}).objective || "plan";
+      const late = (p.late || []).length ? ` · late: ${p.late.map(esc).join(", ")}` : "";
+      const un = (p.unscheduled || []).length ? ` · unscheduled: ${p.unscheduled.map(esc).join(", ")}` : "";
+      return `<div class="apcard" data-ap="${p.incident}"><div class="aphead">Needs your approval <span>#${p.incident} · ${p.clock}</span></div>
+        <div class="atitle">${esc(p.text)}</div>
+        <div class="apbody">Plan <b>${esc(obj)}</b>, passed Safety${p.warnings ? ` with ${p.warnings} warning(s)` : ""}. <b>${p.on_time}/${p.total}</b> jobs on time, high-priority <b>${p.high_ok}/${p.high_total}</b>${late}${un}</div>
+        <div class="apbtn"><button class="ok" data-apa="approve">Approve</button><button class="no" data-apa="reject">Reject</button><span>waiting ${durTxt(p.waiting_s * 1000)}</span></div></div>`;
+    }).join("");
+  }
+  function renderApMode() {
+    const b = $("#apmode"); if (!b) return;
+    const on = !!S.approval_mode, t = on ? "Approval on" : "Approval off";
+    if (b.textContent !== t) { b.textContent = t; b.classList.toggle("on", on); b.title = on ? "Fault responses wait for Approve / Reject before they reach the tractors" : "Safety-approved plans go straight to the tractors. Click to require a supervisor"; }
+  }
+  if ($("#apmode")) $("#apmode").onclick = async (e) => {
+    e.stopPropagation();
+    await fetch("/api/control", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "approval", value: !S.approval_mode }) });
+  };
+
   function renderAlerts() {
+    renderApMode();
+    const aps = approvalCards();
     const list = (typeof STORIES !== "undefined" ? STORIES : []).filter((s) => s.kind !== "initial").slice().reverse().slice(0, 14);
-    if (!list.length) { const h = `<div class="aempty">No alerts. The fleet is running on plan.<br>Break a tractor, close a crossing or press GPS fault to see the agents respond.</div>`; if ($("#alertlist")._h !== h) { $("#alertlist").innerHTML = h; $("#alertlist")._h = h; } $("#alertsum").textContent = ""; return; }
+    if (!list.length && !aps) { const h = `<div class="aempty">No alerts. The fleet is running on plan.<br>Break a tractor, close a crossing or press GPS fault to see the agents respond.</div>`; if ($("#alertlist")._h !== h) { $("#alertlist").innerHTML = h; $("#alertlist")._h = h; } $("#alertsum").textContent = ""; return; }
     const meta = Object.fromEntries((S.agents || []).map((a) => [a.name, a]));
     let active = 0;
-    const html = list.map((s, i) => {
+    const html = aps + list.map((s, i) => {
       const by = (k) => s.steps.find((x) => x.key === k);
       const det = by("detected"), exe = by("executed"), sec = by("second");
       const isBreak = ["breakdown", "gps"].includes(s.kind) || by("broke") || by("gps");
-      const resolved = isBreak ? !!(by("recovered") || by("normal")) : !!exe;
+      const waiting = (S.approvals || []).some((p) => p.incident === s.id);
+      const resolved = !waiting && (isBreak ? !!(by("recovered") || by("normal")) : !!exe);
       if (!resolved) active++;
-      const state = resolved ? (isBreak ? "resolved" : "handled") : "resolving";
+      const state = waiting ? "needs approval" : resolved ? (isBreak ? "resolved" : "handled") : "resolving";
       const expanded = open.has(s.id) || (i === 0 && !open.size && !resolved);
       const stats = [det && exe ? `<span>Detected to safe plan <b>${durTxt(exe.ms - det.ms)}</b></span>` : "", sec ? `<span>Second opinion <b>${durTxt(sec.ms)}</b></span>` : ""].join("");
       const tl = expanded ? `<div class="tl">${s.steps.map((x) => `<div class="s" style="--sc:${STEP_COLOR[x.key] || "#97a39b"}"><b>${esc(x.label)}</b> <span class="tt">${fmtDur(x.ms)} · ${x.clock}</span><div class="tx">${esc((meta[x.who] || {}).title || x.who)}${x.text ? " · " + esc(x.text) : ""}</div></div>`).join("")}</div>` : "";
@@ -109,9 +135,18 @@
         <div class="asub"><span>#${s.id} · ${s.clock}</span><span class="astate">${state}</span><span>${s.messages} msgs</span></div>${stats ? `<div class="astats">${stats}</div>` : ""}${tl}</div>`;
     }).join("");
     const box = $("#alertlist"); if (box._h !== html) { box.innerHTML = html; box._h = html; }
-    $("#alertsum").textContent = active ? `${active} active` : "all resolved";
+    const nap = (S.approvals || []).length;
+    $("#alertsum").textContent = nap ? `${nap} to approve` : active ? `${active} active` : "all resolved";
   }
-  $("#alertlist").onclick = (e) => { const c = e.target.closest("[data-st]"); if (!c) return; const id = +c.dataset.st; if (open.has(id)) open.delete(id); else open.add(id); renderAlerts(); };
+  $("#alertlist").onclick = async (e) => {
+    const btn = e.target.closest("[data-apa]");
+    if (btn) {
+      const card = btn.closest("[data-ap]");
+      card.querySelectorAll("button").forEach((x) => (x.disabled = true));
+      await fetch("/api/approval", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ incident: +card.dataset.ap, action: btn.dataset.apa }) });
+      return;
+    }
+    if (e.target.closest("[data-ap]")) return; const c = e.target.closest("[data-st]"); if (!c) return; const id = +c.dataset.st; if (open.has(id)) open.delete(id); else open.add(id); renderAlerts(); };
 
   // ---------------------------------------------------------------- Agents bar
   const flash = {}; let lastBus = 0;
@@ -129,7 +164,7 @@
   let lastS = null, tick = 0;
   setInterval(() => {
     if (!S || JUDGE) return;
-    if (S !== lastS) { lastS = S; renderFleet(); renderChip(); }
+    if (S !== lastS) { const ap = (S.approvals || []).length !== ((lastS && lastS.approvals) || []).length; lastS = S; renderFleet(); renderChip(); if (ap) renderAlerts(); }
     renderAgents();
     if (tick++ % 4 === 0) { renderAlerts(); fitFooter(); }
   }, 250);

@@ -362,7 +362,7 @@ function drawNet(t) {
     ctx.textBaseline = "alphabetic";
     ctx.font = "700 10.5px Inter, sans-serif"; ctx.fillStyle = col;
     const llmOn = S && S.orch && !S.orch.llm.startsWith("none");
-    const label = n === "llm" ? (llmOn ? "☁ " + S.orch.llm.split(":").slice(1).join(":").slice(0, 20) : "☁ no LLM -> rules") : nd.t;
+    const label = n === "llm" ? (llmOn ? "☁ " + S.orch.llm.split(":").slice(1).join(":").slice(0, 20) : "☁ no LLM -> rules") : (n === "telemetry" && stats.telemetry ? stats.telemetry.title : nd.t);
     if (n === "llm") { ctx.fillText(label, p.x, p.y + 4); }
     else if (["monitor", "planner", "safety", "execution", "navigation", "telemetry"].includes(n) && !roomy) { ctx.textAlign = "left"; ctx.fillText(label, p.x + R + 5, p.y - 2); }
     else ctx.fillText(label, p.x, p.y + R + 12);

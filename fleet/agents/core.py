@@ -34,6 +34,8 @@ from .memory import SharedMemory
 DEFAULT = {"objective": "on_time"}
 ROUTINE = {"repair", "unblock", "open_field", "idle", "unpin", "pin", "abort", "fuel"}
 ROUTE_KINDS = {"block", "unblock", "abort"}
+# supervisor mode: plans that answer these incidents wait for Approve / Reject; routine and self-tuning replans do not
+APPROVAL_KINDS = {"breakdown", "block", "wind", "close_field", "priority", "add_job"}
 STRATEGY_OBJECTIVES = ["on_time", "protect_high", "min_disruption", "min_travel"]
 
 AGENT_META = {
@@ -291,7 +293,7 @@ class PlannerAgent(Agent):
             return False
         return better(score(sim, plan), score(sim, sim.plan)) >= 0
 
-    def propose(self, inc: Incident, strat: dict, path: str):
+    def propose(self, inc: Incident, strat: dict, path: str, extra: dict | None = None):
         sim = self.sim
         plan, report = self.tool("optimize_plan", lambda: sim.propose(strat), {"objective": strat.get("objective"),
                                  **({"defer": strat["defer"]} if strat.get("defer") else {}), **({"avoid": strat["avoid"]} if strat.get("avoid") else {})},
@@ -299,7 +301,7 @@ class PlannerAgent(Agent):
         sc = score(sim, plan)
         self.send("safety", "proposal", f"Plan candidate [{strat.get('objective')}] for: {inc.text[:70]}, {sc['on_time']}/{sc['total']} on time, "
                                         f"high-priority {sc['high_ok']}/{sc['high_total']}",
-                  {"plan": plan, "report": report, "strategy": strat, "path": path}, incident=inc.id)
+                  {"plan": plan, "report": report, "strategy": strat, "path": path, **(extra or {})}, incident=inc.id)
 
     # ------------------------------------------------------------------ deliberation result
     def consider_strategy(self, inc: Incident, data: dict):
@@ -314,7 +316,8 @@ class PlannerAgent(Agent):
         inc.llm_strategy = strat
         if data.get("error") and not data.get("strategy"):
             self.send(self.name, "thought", f"Deliberation failed ({data['error']}), reflex plan stays in force", incident=inc.id)
-            inc.status = "resolved"
+            if inc.id not in self.o.pending_approvals:
+                inc.status = "resolved"
             return
         cur_plan, _ = sim.propose(inc.strategy)
         new_plan, new_rep = sim.propose(strat)
@@ -331,7 +334,8 @@ class PlannerAgent(Agent):
                                             f" ({a['on_time']} vs {b['on_time']} jobs). {inc.rationale[:120]}",
                       {"plan": new_plan, "report": new_rep, "strategy": strat, "path": "deliberate"}, incident=inc.id)
         else:
-            inc.status = "resolved"
+            if inc.id not in self.o.pending_approvals:
+                inc.status = "resolved"
             self.send(self.name, "thought", f"🧠 Deliberation ({inc.provider}, {inc.delib_ms / 1000:.1f}s) confirms the reflex plan "
                                             f"[{strat.get('objective')}: {a['weighted']} vs {b['weighted']}], no change needed", incident=inc.id)
 
@@ -394,6 +398,16 @@ class ExecutionAgent(Agent):
         inc = self.o.incidents.get(msg.incident)
         if msg.data.get("hold"):
             return
+        if self.o.require_approval and inc and inc.kind in APPROVAL_KINDS and not msg.data.get("approved_by"):
+            self.hold(inc, msg)
+            return
+        if (self.o.require_approval and inc and self.o.pending_approvals and not msg.data.get("approved_by")
+                and inc.kind not in ROUTINE and inc.kind not in APPROVAL_KINDS and inc.kind != "initial"):
+            # a self-tuning replan must not slip a held change past the supervisor; approving re-plans on the current state anyway
+            waiting = ", ".join(f"#{i}" for i in self.o.pending_approvals)
+            inc.status = "deferred to supervisor decision"
+            self.send("operator", "hold", f"Plan change deferred: the supervisor has not decided on {waiting} yet", incident=inc.id)
+            return
         before = {t.id: [x.label() for x in t.queue[:3]] for t in sim.tractors.values()}
         path = msg.data.get("path", "reflex")
         exp = self.tool("dispatch_plan", lambda: sim.commit(msg.data["plan"], msg.data["report"], inc.text if inc else "plan",
@@ -406,7 +420,7 @@ class ExecutionAgent(Agent):
                 inc.safe_ms = (time.perf_counter() - inc.t0) * 1000
             if path == "deliberate":
                 inc.status = "improved"
-            elif inc.status == "open":
+            elif inc.status in ("open", "approved, executing"):
                 inc.status = "reflex plan live, deliberating" if inc.id in self.o.deliberating else "resolved"
         for tr in sim.tractors.values():
             now_q = [x.label() for x in tr.queue[:3]]
@@ -419,7 +433,29 @@ class ExecutionAgent(Agent):
         self.memory.record_episode({"incident": inc.id if inc else None, "t": min_to_hhmm(sim.now), "kind": inc.kind if inc else "plan",
                                     "tractor": (inc.data or {}).get("tractor") if inc else None, "text": inc.text if inc else "",
                                     "path": path, "strategy": msg.data.get("strategy"), "plan_version": exp["version"],
-                                    "impact": exp.get("impact_text"), "safe_ms": round(inc.safe_ms, 2) if inc and inc.safe_ms else None})
+                                    "impact": exp.get("impact_text"), "safe_ms": round(inc.safe_ms, 2) if inc and inc.safe_ms else None,
+                                    **({"approved_by": msg.data["approved_by"]} if msg.data.get("approved_by") else {})})
+
+    def hold(self, inc: Incident, msg: Message):
+        """Supervisor mode: a Safety-approved plan waits for a person before it reaches the tractors."""
+        sim = self.sim
+        sc = score(sim, msg.data["plan"])
+        cur = score(sim, sim.plan) if sim.plan is not None else None
+        strat = msg.data.get("strategy") or dict(DEFAULT)
+        self.o.pending_approvals[inc.id] = {
+            "incident": inc.id, "kind": inc.kind, "text": inc.text, "strategy": strat, "path": msg.data.get("path", "reflex"),
+            "t": sim.now, "clock": min_to_hhmm(sim.now), "wall": time.time(),
+            "on_time": sc["on_time"], "total": sc["total"], "high_ok": sc["high_ok"], "high_total": sc["high_total"],
+            "late": sc["late"][:6], "unscheduled": sc["unscheduled"][:6],
+            "current_on_time": cur["on_time"] if cur else None,
+            "warnings": len((msg.data.get("report") or {}).get("warnings") or []),
+        }
+        inc.status = "awaiting approval"
+        if inc.safe_ms is None:
+            inc.safe_ms = (time.perf_counter() - inc.t0) * 1000
+        self.send("operator", "hold", f"Plan [{strat.get('objective')}] passed Safety and waits for supervisor approval: "
+                                      f"{sc['on_time']}/{sc['total']} on time, high-priority {sc['high_ok']}/{sc['high_total']}",
+                  {"strategy": strat, "path": msg.data.get("path")}, incident=inc.id)
 
 
 class LiaisonAgent(Agent):
@@ -612,6 +648,50 @@ class TelemetryAgent(Agent):
             self.last_fact = now
 
 
+class FieldTelemetryAgent(Agent):
+    """Telemetry from real machines posted to /api/telemetry. Used when no AgOpenWeb twin holds the 'telemetry' seat."""
+    name = "telemetry"
+
+    def __init__(self, o, feed):
+        super().__init__(o)
+        self.feed = feed
+        self.title = "Machine Telemetry"
+        self.role = ("Receives GPS samples from real machines over /api/telemetry, runs the stall / link-loss detector "
+                     f"({feed.engine}) and reports faults to Fault Detection")
+        self.note = ""
+
+    def handle(self, msg: Message):
+        return
+
+
+def field_observe(agent: Agent, feed) -> None:
+    """Run the telemetry detector once and post what it found, as messages from 'telemetry' to 'monitor'."""
+    sim = agent.sim
+    state = {}
+    for tid in feed.idx:
+        tr = sim.tractors.get(tid)
+        if tr is not None:
+            state[tid] = (not tr.broken and tr.status() in ("travel", "work"), bool(tr.broken))
+    for ev in feed.poll(state):
+        tid, secs, sp = ev["tractor"], ev["secs"], ev["speed"]
+        if ev["event"] == "stall":
+            agent.send("monitor", "fault", f"Telemetry: {tid} stopped (speed {sp:.1f} kph for {secs:.0f}s) while the plan has it working",
+                       {"event": {"kind": "breakdown", "tractor": tid, "why": "machine telemetry shows it stopped"}, "stalled_s": secs})
+        elif ev["event"] == "link_lost":
+            agent.send("monitor", "fault", f"Telemetry: no data from {tid} for {secs:.0f}s while the plan has it working, safe-stop {tid}",
+                       {"event": {"kind": "breakdown", "tractor": tid, "why": "machine telemetry link lost"}, "stalled_s": secs})
+        elif ev["event"] == "recovered":
+            agent.send("monitor", "event", f"Telemetry: {tid} moving again ({sp:.1f} kph for {secs:.0f}s), back in service",
+                       {"event": {"kind": "repair", "tractor": tid}, "stalled_s": secs})
+    if getattr(agent, "_tel_seen", -1) == feed.received:
+        return
+    agent._tel_seen = feed.received
+    for tid, row in feed.snapshot()["tractors"].items():
+        if "lat" in row and "lon" in row:
+            agent.memory.set_fact(f"telemetry.{tid}", f"{row['lat']:.5f}, {row['lon']:.5f} · {row['speed']:.1f} kph · {row['age_s']:.0f}s ago",
+                                  agent.name, sim.now)
+
+
 # ====================================================================== helpers
 def signature(inc: Incident, sim) -> str:
     k, d = inc.kind, inc.data or {}
@@ -665,8 +745,11 @@ Prefer higher priority-weighted on-time score; break ties by fewer late high-pri
 # ====================================================================== orchestrator
 class Orchestrator:
     def __init__(self, sim, memory_path=None, async_llm: bool = True, deliberate: bool = True, use_llm: bool = True,
-                 bridge=None):
+                 bridge=None, feed=None, require_approval: bool = False):
         self.sim = sim
+        self.feed = feed  # fleet.telemetry.TelemetryFeed: samples from real machines (/api/telemetry)
+        self.require_approval = require_approval  # supervisor approves non-routine plans before Execution commits
+        self.pending_approvals: dict[int, dict] = {}
         self.use_llm = use_llm
         self.bus = Bus(lambda: sim.now)
         self.memory = SharedMemory(memory_path)
@@ -699,8 +782,47 @@ class Orchestrator:
         self.collect()
         if self.telemetry:
             self.telemetry.observe()
+        if self.feed is not None and self.feed.idx:
+            field_observe(self.field_agent(), self.feed)
         self.monitor.observe()
         self.drain()
+
+    # ------------------------------------------------------------------ supervisor approval
+    def decide(self, incident: int, action: str, by: str = "supervisor", reason: str = "") -> dict:
+        """approve: re-plan with the held strategy on the current state, Safety checks it again, Execution commits.
+        reject: drop the proposal, tractors keep their current tasks."""
+        p = self.pending_approvals.pop(incident, None)
+        inc = self.incidents.get(incident)
+        if p is None or inc is None:
+            return {"ok": False, "msg": f"No plan waiting for approval for incident #{incident}"}
+        self.human_interventions += 1
+        if action == "approve":
+            self.execution.send("operator", "decision", f"✅ {by} approved plan [{p['strategy'].get('objective')}], re-checking on the current state",
+                                {"strategy": p["strategy"]}, incident=incident)
+            inc.status = "approved, executing"
+            self.planner.propose(inc, p["strategy"], p["path"], {"approved_by": by})
+            self.drain()
+            return {"ok": True, "msg": f"Approved, plan for #{incident} sent to the tractors", "status": inc.status}
+        inc.status = "rejected by supervisor, tasks kept"
+        self.execution.send("operator", "decision", f"✋ {by} rejected the plan" + (f" ({reason})" if reason else "") + ", tractors keep their current tasks",
+                            {"strategy": p["strategy"]}, incident=incident)
+        self.memory.record_episode({"incident": incident, "t": min_to_hhmm(self.sim.now), "kind": inc.kind,
+                                    "tractor": (inc.data or {}).get("tractor"), "text": inc.text, "path": "rejected",
+                                    "strategy": p["strategy"], "rejected_by": by, "reason": reason})
+        return {"ok": True, "msg": f"Rejected, current tasks kept for #{incident}", "status": inc.status}
+
+    def approvals_json(self) -> list[dict]:
+        now = time.time()
+        return [{**{k: v for k, v in p.items() if k != "wall"}, "waiting_s": round(now - p["wall"])} for p in self.pending_approvals.values()]
+
+    def field_agent(self) -> Agent:
+        """The agent that speaks for /api/telemetry: the AgOpenWeb twin if present, else a Machine Telemetry agent created on first data."""
+        a = self.agents.get("telemetry")
+        if a is None:
+            a = FieldTelemetryAgent(self, self.feed)
+            self.agents["telemetry"] = a
+            self.bus.register("telemetry")
+        return a
 
     def drain(self, limit: int = 400):
         n = 0
@@ -888,7 +1010,8 @@ class Orchestrator:
               ("monitor", "risk"): ("detected", "Detected"), ("navigation", "reply"): ("route", "Route check"),
               ("planner", "proposal"): ("planned", "New plan"), ("safety", "approved"): ("verified", "Safety check passed"),
               ("safety", "rejected"): ("rejected", "Safety check failed"), ("execution", "ack"): ("executed", "Sent to tractors"),
-              ("planner", "strategy"): ("second", "Second opinion"), ("planner", "memory"): ("learned", "Saved to memory")}
+              ("planner", "strategy"): ("second", "Second opinion"), ("planner", "memory"): ("learned", "Saved to memory"),
+              ("execution", "hold"): ("awaiting", "Waiting for supervisor"), ("execution", "decision"): ("decision", "Supervisor decision")}
 
     def story(self, inc: Incident) -> list[dict]:
         """Timeline of one incident: what broke, how it was detected, planned, checked, executed and recovered."""
@@ -975,7 +1098,9 @@ class Orchestrator:
         for a in self.agents.values():
             uses_llm = a.name in ("planner", "liaison")
             eng = (f"{cfg['name']} · {cfg['model']}" if cfg else "rules (no LLM)") if uses_llm else "deterministic tools"
-            if a.name == "telemetry":
+            if a.name == "telemetry" and not hasattr(a, "b"):
+                eng = f"/api/telemetry · {a.feed.engine} detector"
+            elif a.name == "telemetry":
                 eng = "AgOpenWeb · " + ("LIVE" if a.b.fresh() else "connecting…") + ("" if a.b.has_control else " (observer)")
             out.append({"name": a.name, "title": a.title, "emoji": a.emoji, "color": a.color, "role": a.role,
                         "engine": eng,

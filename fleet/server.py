@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hmac
 import io
 import json
 import os
@@ -22,6 +23,7 @@ from . import explain, llm, nlp
 from .agents import Orchestrator
 from .agents import testcases
 from .sim import Simulation
+from .telemetry import TelemetryFeed
 from .world import hhmm_to_min, load_scenario, min_to_hhmm
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,13 +50,17 @@ class Engine:
         if url:
             from .integrations.agopenweb import AgOpenWebBridge
             self.bridge = AgOpenWebBridge(url, os.getenv("FLEET_AGOPENWEB_TRACTOR", "T1"))
+        self.feed = TelemetryFeed()  # real machines POST to /api/telemetry; kept across resets
+        self.approval = os.getenv("FLEET_APPROVAL", "0") == "1"
         self.reset()
 
     def reset(self, sc: dict | None = None, script: list | None = None, case: str | None = None):
         self.sc = sc or load_scenario(self.scenario_path)
         self.copilot = Simulation(self.sc, "copilot", resilience=True, autoplan=False)
         self.ghost = Simulation(self.sc, "fcfs")
-        self.orch = Orchestrator(self.copilot, memory_path=MEMORY, async_llm=True, bridge=self.bridge)
+        self.feed.reset()
+        self.orch = Orchestrator(self.copilot, memory_path=MEMORY, async_llm=True, bridge=self.bridge, feed=self.feed,
+                                 require_approval=self.approval)
         self.orch.on_event = lambda c, src, r: (self.ghost.apply_event(dict(c), src) if r.get("ok") else None,
                                                  self._note_injected(c, src, r))
         self.script = list(script or [])
@@ -212,6 +218,8 @@ class Engine:
             "case": self.case, "script_left": len(self.script),
             "agopenweb": ({**self.bridge.snapshot(), "note": self.orch.telemetry.note, "gps_fault_active": self.orch.telemetry.gps_broke}
                           if self.bridge and self.orch.telemetry else None),
+            "approval_mode": self.orch.require_approval, "approvals": self.orch.approvals_json(),
+            "telemetry": self.feed.snapshot() if self.feed.idx else None,
             "violations": c.violations[-5:], "ghost_violations": len(g.violations),
             "llm": llm.status(),
         }
@@ -283,7 +291,7 @@ PUBLIC_POST_OK = {"/api/event"}
 PUBLIC_EVENT_KINDS = {"breakdown", "repair", "block", "unblock", "wind", "priority"}
 
 
-PUBLIC_GET_BLOCKED = ("/api/memory", "/api/tests", "/api/proof", "/api/log.json", "/api/log.csv", "/api/whynot")
+PUBLIC_GET_BLOCKED = ("/api/memory", "/api/tests", "/api/proof", "/api/log.json", "/api/log.csv", "/api/whynot", "/api/telemetry")
 TRUSTED = {"127.0.0.1", "::1", "localhost", "testclient"} | {x.strip() for x in os.getenv("FLEET_TRUSTED", "").split(",") if x.strip()}
 
 
@@ -299,10 +307,23 @@ def is_public(request) -> bool:
     return host not in TRUSTED
 
 
+def telemetry_token_ok(request) -> bool:
+    want = os.getenv("FLEET_TELEMETRY_TOKEN", "").strip()
+    if not want:
+        return False
+    got = request.headers.get("x-fleet-token") or ""
+    auth = request.headers.get("authorization") or ""
+    if not got and auth.lower().startswith("bearer "):
+        got = auth[7:]
+    return hmac.compare_digest(got.strip().encode(), want.encode())
+
+
 @app.middleware("http")
 async def guard_public(request: Request, call_next):
     """Judges on the public QR link may only inject faults; control, reset, memory, tests, chaos stay local-only."""
     pub = is_public(request)
+    if request.url.path == "/api/telemetry" and telemetry_token_ok(request):
+        return await call_next(request)  # machines and gateways authenticate with FLEET_TELEMETRY_TOKEN
     if pub and request.method == "GET" and request.url.path.startswith(PUBLIC_GET_BLOCKED):
         return JSONResponse({"ok": False, "msg": "This page is only available on the presenter's laptop."}, status_code=403)
     if pub and request.method != "GET":
@@ -397,6 +418,10 @@ async def api_control(req: Request):
         ENGINE.toast("🧽 Learned reflexes forgotten, next incidents will deliberate again", "info")
     elif a == "jump":
         ENGINE.jump_to(int(b.get("value")))
+    elif a == "approval":
+        ENGINE.approval = ENGINE.orch.require_approval = bool(b.get("value"))
+        ENGINE.toast("Supervisor approval ON: plans that answer faults wait for Approve / Reject" if ENGINE.approval
+                     else "Supervisor approval OFF: Safety-approved plans go straight to the tractors", "info")
     elif a == "offline":
         llm.set_offline(bool(b.get("value")))
         ENGINE.toast("☁️✖ Cloud LLM disabled, running on the local model / templates" if b.get("value") else "☁️ Cloud LLM re-enabled", "info")
@@ -413,6 +438,45 @@ async def api_command(req: Request):
     ENGINE.orch.operator_command(text, b.get("source", "operator"))
     new = ENGINE.orch.answers[n:]
     return {"ok": True, "results": [{"kind": "why", "text": a["text"], "whynot": a.get("whynot", []), "job": a.get("job")} for a in new]}
+
+
+@app.post("/api/telemetry")
+async def api_telemetry_post(req: Request):
+    """GPS samples from real machines. Body: one sample or {"samples": [...]}; each sample
+    {"tractor": "T2", "speed": 7.5, "lat": .., "lon": .., "heading": .., "status": "..", "ts": ..}. Speed in kph.
+    Needs FLEET_TELEMETRY_TOKEN (header X-Fleet-Token or Authorization: Bearer) unless sent from this machine."""
+    if os.getenv("FLEET_TELEMETRY_TOKEN", "").strip() and not telemetry_token_ok(req):
+        return JSONResponse({"ok": False, "msg": "missing or wrong telemetry token"}, status_code=401)
+    try:
+        body = await req.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"ok": False, "msg": "body must be JSON"}, status_code=400)
+    samples = body.get("samples") if isinstance(body, dict) and "samples" in body else (body if isinstance(body, list) else [body])
+    if not isinstance(samples, list) or len(samples) > 500:
+        return JSONResponse({"ok": False, "msg": "samples must be a list of at most 500"}, status_code=400)
+    r = ENGINE.feed.ingest(samples, set(ENGINE.copilot.tractors))
+    return {"ok": r["accepted"] > 0 or not samples, **r, "engine": ENGINE.feed.engine}
+
+
+@app.get("/api/telemetry")
+async def api_telemetry_get():
+    return ENGINE.feed.snapshot()
+
+
+@app.post("/api/approval")
+async def api_approval(req: Request):
+    b = await req.json()
+    action = b.get("action")
+    if action not in ("approve", "reject"):
+        return JSONResponse({"ok": False, "msg": "action must be approve or reject"}, status_code=400)
+    try:
+        inc = int(b.get("incident"))
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "msg": "incident id required"}, status_code=400)
+    r = ENGINE.orch.decide(inc, action, b.get("by") or "supervisor", (b.get("reason") or "")[:200])
+    if r.get("ok"):
+        ENGINE.toast(("✅ " if action == "approve" else "✋ ") + r["msg"], "info")
+    return r
 
 
 @app.get("/api/why")
