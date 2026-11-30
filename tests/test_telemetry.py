@@ -171,6 +171,7 @@ def test_approval_holds_plan_until_supervisor_approves():
     keys = [s["key"] for s in next(s for s in o.stories() if s["kind"] == "breakdown")["steps"]]
     assert keys.index("verified") < keys.index("awaiting") < keys.index("decision") < keys.index("executed")
     assert o.memory.episodes[-1].get("approved_by") == "supervisor"
+    assert not [i for i in o.incidents.values() if i.status.startswith("deferred")], "deferred replans left open"
     assert sim.check_invariants() in (None, [])
 
 
@@ -184,6 +185,21 @@ def test_two_held_faults_each_approve_commits():
     assert o.decide(a.id, "approve")["ok"] and sim.plan_version == v + 1, "approval blocked by the other pending fault"
     b = next(iter(o.pending_approvals))
     assert o.decide(b, "approve")["ok"] and sim.plan_version == v + 2 and not o.pending_approvals
+
+
+def test_replan_during_pending_decision_is_deferred_then_closed():
+    from fleet.agents.core import DEFAULT
+    sim, o = _orch(require_approval=True)
+    inc = _break_t2(o, sim)
+    risk = o.new_incident("risk", "High-priority J5 projected to miss its deadline", {"job": "J5"}, "deadline")
+    v = sim.plan_version
+    o.planner.propose(risk, dict(DEFAULT), "deliberate")
+    o.drain()
+    assert sim.plan_version == v and risk.status.startswith("deferred"), "a replan slipped past a pending decision"
+    o.decide(inc.id, "approve")
+    assert risk.status == "resolved" and sim.plan_version == v + 1
+    keys = [s["key"] for s in next(s for s in o.stories() if s["id"] == risk.id)["steps"]]
+    assert "executed" in keys
 
 
 def test_approval_reject_keeps_current_tasks():

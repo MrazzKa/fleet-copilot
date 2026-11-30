@@ -655,7 +655,7 @@ class FieldTelemetryAgent(Agent):
     def __init__(self, o, feed):
         super().__init__(o)
         self.feed = feed
-        self.title = "Machine Telemetry"
+        self.title = "Telemetry"
         self.role = ("Receives GPS samples from real machines over /api/telemetry, runs the stall / link-loss detector "
                      f"({feed.engine}) and reports faults to Fault Detection")
         self.note = ""
@@ -802,14 +802,25 @@ class Orchestrator:
             inc.status = "approved, executing"
             self.planner.propose(inc, p["strategy"], p["path"], {"approved_by": by})
             self.drain()
+            self._close_deferred(incident)
             return {"ok": True, "msg": f"Approved, plan for #{incident} sent to the tractors", "status": inc.status}
         inc.status = "rejected by supervisor, tasks kept"
+        self._close_deferred(incident)
         self.execution.send("operator", "decision", f"✋ {by} rejected the plan" + (f" ({reason})" if reason else "") + ", tractors keep their current tasks",
                             {"strategy": p["strategy"]}, incident=incident)
         self.memory.record_episode({"incident": incident, "t": min_to_hhmm(self.sim.now), "kind": inc.kind,
                                     "tractor": (inc.data or {}).get("tractor"), "text": inc.text, "path": "rejected",
                                     "strategy": p["strategy"], "rejected_by": by, "reason": reason})
         return {"ok": True, "msg": f"Rejected, current tasks kept for #{incident}", "status": inc.status}
+
+    def _close_deferred(self, decided: int):
+        """Replans that were deferred while the supervisor decided are settled by that decision."""
+        if self.pending_approvals:
+            return
+        for i in self.incidents.values():
+            if i.status == "deferred to supervisor decision":
+                i.status = "resolved"
+                self.execution.send("monitor", "ack", f"Covered by the supervisor decision on #{decided}, no separate plan change", incident=i.id)
 
     def approvals_json(self) -> list[dict]:
         now = time.time()
